@@ -107,6 +107,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_EMPTY_TRACKING = StateTrackMetadata()
+
 
 def get_batch_return_hidden_states_mode(reqs: List[Req]) -> CaptureHiddenMode:
     mode = CaptureHiddenMode.NULL
@@ -507,7 +509,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     out_cache_loc_dsv4: Optional[Any] = None
 
     # The forward inputs and the result's launch evidence have separate lifetimes.
-    state_track_metadata: StateTrackMetadata = StateTrackMetadata()
+    state_track_metadata: StateTrackMetadata = _EMPTY_TRACKING
     decode_tracking: DecodeTracking | None = None
     pending_state_init: PendingStateInit = PendingStateInit()
 
@@ -1446,7 +1448,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             )
 
     def _clear_tracking(self) -> None:
-        self.state_track_metadata = StateTrackMetadata()
+        self.state_track_metadata = _EMPTY_TRACKING
         self.decode_tracking = None
 
     def merge_batch(self, other: ScheduleBatch):
