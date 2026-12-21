@@ -246,6 +246,15 @@ class TestSharedPrefillMemoryBudget(unittest.TestCase):
             chunk_limit=16,
         )
 
+    def test_stateless_admission_skips_request_pricing(self):
+        budget = self.budget
+        self.assertFalse(budget.has_state_slots)
+        self.assertEqual(budget.request_held_state_slots(None), 0)
+        self.assertEqual(budget.request_state_slots(None), 0)
+        with patch.object(budget, "request_state_slots") as price:
+            self.assertEqual(budget.state_slots_with_load_back(None), 0)
+            price.assert_not_called()
+
     def test_waiting_blocks_protect_all_pools_only_during_admission(self):
         budget = self.budget
         with budget.reserve_decode_blocks(count=2, block_size=budget.page_size):
@@ -932,6 +941,16 @@ class TestFixedPrefillMemoryBudget(unittest.TestCase):
         allocator.full_available_size = lambda: 128
         allocator.swa_available_size = lambda: 64
         return allocator
+
+    def test_fresh_block_checks_full_capacity_before_window_capacity(self):
+        allocator = self._allocator()
+        budget = create_prefill_budget(allocator, _cache())
+        with patch.object(allocator, "swa_available_size", return_value=64) as window:
+            self.assertFalse(budget.can_fit_block(132))
+            window.assert_not_called()
+            self.assertFalse(budget.can_fit_block(68))
+            self.assertTrue(budget.can_fit_block(64))
+            self.assertEqual(budget.available_block_tokens(), 64)
 
     def test_waiting_blocks_protect_both_fixed_pools(self):
         budget = create_prefill_budget(self._allocator(), _cache())
