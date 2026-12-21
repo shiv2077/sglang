@@ -621,6 +621,49 @@ class TestFdfoOverlap(CustomTestCase):
         self.assertEqual(req.extend_end, 4)
         self.assertIsNotNone(req.lock)
 
+    def test_short_output_needs_a_full_final_block(self):
+        self.config.block_size = 32
+        req = self.req([2] * 32, limit=1, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=48,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(page_size=4),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(req.lock)
+        self.assertFalse(req.dllm_initialized)
+
+        # With sufficient capacity the same request can advance on its own.
+        adder.memory_budget.allocator.available_size.return_value = 72
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [req])
+        self.assertEqual(req.extend_end, 32)
+        req.kv.req_pool_idx = 0
+        req.prefix_len = req.extend_end
+        req.init_next_round_input()
+        self.assertEqual(adder.add_dllm_staging_req(req), AddReqResult.CONTINUE)
+        self.assertEqual(req.extend_end, 64)
+
+    def test_output_charge_respects_the_block_origin(self):
+        self.config.block_size = 32
+        adder = self._make_prefill_adder(
+            available_size=512, tree_cache=RadixCache.create_simulated(page_size=4)
+        )
+        for prompt, limit, separate, physical_end in (
+            (32, 1, False, 64),
+            (32, 31, False, 64),
+            (32, 32, False, 64),
+            (32, 33, False, 96),
+            (31, 1, False, 32),
+            (31, 2, False, 64),
+            (31, 1, True, 63),
+        ):
+            with self.subTest(prompt=prompt, limit=limit, separate=separate):
+                self.config.requires_separate_context_encoding = separate
+                req = self.req([2] * prompt, limit=limit, incoming=True)
+                self.assertEqual(adder._prefill_charge(req)[0], physical_end + 4)
+
     def test_blocked_incoming_prefill_allows_the_next_decode_block(self):
         """A blocked prefill needs the KV that a previous decode can release."""
         decoding = self.req([1], output=[2, 3, 4])
@@ -678,6 +721,37 @@ class TestFdfoOverlap(CustomTestCase):
         self.scheduler._retract_stalled_dllm_request()
         retract.assert_called_once()
         self.scheduler._abort_unavailable.assert_called_once()
+
+    def test_retraction_allows_new_requests_beside_a_long_decode(self):
+        holder = self.req([1], limit=4096)
+        holder.kv.req_pool_idx = 1
+        retry = self.req([2] * 8, limit=1)
+        retry.reset_for_retract()
+        incoming = self.req([3] * 8, limit=5, incoming=True)
+        adder = self._make_prefill_adder(
+            available_size=100000,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(page_size=4),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [retry, incoming])
+        self.assertEqual(holder.dllm_phase, DllmReqPhase.STAGING_DECODE)
+
+    def test_retry_leaves_the_next_block_for_the_holder(self):
+        holder = self.req([1], limit=4096)
+        holder.kv.req_pool_idx = 1
+        retry = self.req([2] * 8, limit=1)
+        retry.reset_for_retract()
+        # 13 tokens for the retry fit alone but not beside the next four.
+        adder = self._make_prefill_adder(
+            available_size=16,
+            rem_input_tokens=128,
+            tree_cache=RadixCache.create_simulated(),
+        )
+        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
+        self.assertEqual(adder.can_run_list, [holder])
+        self.assertIsNone(retry.lock)
+        self.assertEqual(holder.extend_end, 4)
 
     def test_retracted_context_waits_for_the_other_decode_to_finish(self):
         """Replaying the context immediately would starve the next decode block."""

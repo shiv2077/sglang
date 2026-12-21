@@ -580,7 +580,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         if group is not None:
             group.alloc_group_begin(num_candidates)
         try:
-            yield PrefillScan(cache=self, mode=mode, track_state=slots is not None)
+            yield PrefillScan(
+                cache=self,
+                mode=mode,
+                stateless_scope=MatchScope(self) if slots is None else None,
+            )
         finally:
             if group is not None:
                 group.alloc_group_end()

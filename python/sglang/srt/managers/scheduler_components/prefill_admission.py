@@ -166,6 +166,18 @@ class PrefillOutcome(msgspec.Struct, frozen=True, kw_only=True):
             raise ValueError("An admitted request cannot be UNSCHEDULABLE")
 
 
+# Outcomes are immutable and the same few decisions recur across the scan.
+_REJECTED = {
+    verdict: PrefillOutcome(admitted=False, scan_verdict=verdict)
+    for verdict in AddReqResult
+}
+_ADMITTED = {
+    verdict: PrefillOutcome(admitted=True, scan_verdict=verdict)
+    for verdict in AddReqResult
+    if verdict is not AddReqResult.UNSCHEDULABLE
+}
+
+
 @dataclass(frozen=True, slots=True)
 class _PrefillAdmission:
     prefix_len: int
@@ -477,13 +489,22 @@ class PrefillAdder:
         Remaining, then clipped: clip-then-subtract would zero out a request
         that has already generated >= CLIP tokens but still has a long decode
         ahead, under-reserving its window."""
-        return beam_decode_budget(
-            req,
-            min(
-                max(req.sampling_params.max_new_tokens - len(req.output_ids), 0),
-                CLIP_MAX_NEW_TOKENS,
-            ),
+        remaining = min(max(self._tokens_left(req), 0), CLIP_MAX_NEW_TOKENS)
+        if self.dllm_config is not None:
+            return self._dllm_output_tokens(req, remaining)
+        return beam_decode_budget(req, remaining)
+
+    def _dllm_output_tokens(self, req: Req, remaining: int) -> int:
+        """Count through the final physical block, including its unused tail."""
+        # A mixed first block can use the last prompt positions. A separate
+        # context pass starts a fresh block at the end of the committed input.
+        block = self.dllm_block_size
+        used = (
+            0
+            if self.dllm_config.requires_separate_context_encoding
+            else req.seqlen % block
         )
+        return -(-(used + max(1, remaining)) // block) * block - used
 
     def _prefill_input_len(self, req: Req) -> int:
         # dLLM appends synthetic masks for the next block. Those positions
@@ -955,25 +976,13 @@ class PrefillAdder:
         req.extend_end = req.prefix_len + new_len
         self._admit(req)
 
-        # Update budget: reserve max_new_tokens only if not truncated. A budget
-        # pricing demands reserves only the rows past this block the request may
-        # still write: rows up to extend_end are this block's or held already.
-        if truncated:
-            max_new_tokens = 0
-        elif self.memory_budget.prices_by_demand:
-            max_new_tokens = min(
-                max(
-                    len(req.origin_input_ids)
-                    + req.sampling_params.max_new_tokens
-                    - req.extend_end,
-                    0,
-                ),
-                CLIP_MAX_NEW_TOKENS,
-            )
-        else:
-            max_new_tokens = min(
-                req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
-            )
+        # The current block can include part or all of the output budget.
+        # Only reserve positions beyond this block for future denoising.
+        max_new_tokens = (
+            0
+            if truncated
+            else max(0, req.seqlen + self._swa_new_tokens(req) - req.extend_end)
+        )
         self._update_prefill_budget(
             0,
             req.extend_len,
@@ -1334,10 +1343,10 @@ class PrefillAdder:
                 selected_requests=len(self.can_run_list),
                 max_requests=x,
             )
-            return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.OTHER)
+            return _REJECTED[AddReqResult.OTHER]
 
         if self.chunked_req_waits:
-            return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.NO_TOKEN)
+            return _REJECTED[AddReqResult.NO_TOKEN]
 
         max_new = self._swa_new_tokens(req)
         total_tokens, state_slots = self._prefill_charge(req)
@@ -1347,7 +1356,7 @@ class PrefillAdder:
                 and self.tree_cache.buffer_pipeline is not None
             ):
                 self.tree_cache.buffer_pipeline.defer_staged_admission(req, "mamba")
-            return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.NO_TOKEN)
+            return _REJECTED[AddReqResult.NO_TOKEN]
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
@@ -1364,7 +1373,7 @@ class PrefillAdder:
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
-                return PrefillOutcome(admitted=False, scan_verdict=admission)
+                return _REJECTED[admission]
 
             # A rejected candidate must not report prefillable or queue H2D.
             if (self.prefill_delayer_single_pass is not None) and (
@@ -1376,12 +1385,10 @@ class PrefillAdder:
                     waiting_queue_len=self.waiting_queue_len,
                 )
             ):
-                return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.OTHER)
+                return _REJECTED[AddReqResult.OTHER]
 
             if not self.memory_budget.prepare_state_slots(state_slots):
-                return PrefillOutcome(
-                    admitted=False, scan_verdict=AddReqResult.NO_TOKEN
-                )
+                return _REJECTED[AddReqResult.NO_TOKEN]
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
@@ -1394,9 +1401,7 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
-                    return PrefillOutcome(
-                        admitted=False, scan_verdict=AddReqResult.OTHER
-                    )
+                    return _REJECTED[AddReqResult.OTHER]
 
             if req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
@@ -1438,9 +1443,7 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
-                        return PrefillOutcome(
-                            admitted=False, scan_verdict=AddReqResult.NO_TOKEN
-                        )
+                        return _REJECTED[AddReqResult.NO_TOKEN]
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
@@ -1451,9 +1454,7 @@ class PrefillAdder:
                             )
                         )
                 if loaded is None:
-                    return PrefillOutcome(
-                        admitted=False, scan_verdict=AddReqResult.OTHER
-                    )
+                    return _REJECTED[AddReqResult.OTHER]
                 req.host_loaded_length, req.last_node = loaded
                 state_slots = self._state_slots_for_req(req)
                 if 0 < req.host_loaded_length < promised_host_hit:
@@ -1500,7 +1501,7 @@ class PrefillAdder:
                         has_chunked_req=has_chunked_req,
                     )
                     if isinstance(admission, AddReqResult):
-                        return PrefillOutcome(admitted=False, scan_verdict=admission)
+                        return _REJECTED[admission]
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
                     req.kv.protect_prefix(req.prefix_len)
@@ -1517,13 +1518,11 @@ class PrefillAdder:
                 if not self._kv_shard_reserve_scratch(
                     prefix_len=admission.prefix_len, extend_len=admission.extend_len
                 ):
-                    return PrefillOutcome(
-                        admitted=False, scan_verdict=AddReqResult.OTHER
-                    )
+                    return _REJECTED[AddReqResult.OTHER]
 
             self._commit_prefill_admission(req, admission, state_slots)
 
-        return PrefillOutcome(admitted=True, scan_verdict=self.budget_state())
+        return _ADMITTED[self.budget_state()]
 
     def _prefill_charge(self, req: Req) -> tuple[int, int]:
         """The total tokens and state slots `add_one_req` prices ``req`` at."""

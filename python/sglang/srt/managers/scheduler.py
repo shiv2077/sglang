@@ -5480,59 +5480,7 @@ class Scheduler(
             # The next chunk runs ahead of the verdict; a failed load aborts both.
             chunked_req.prefix_len = chunked_req.kv.kv_committed_len
         self.prefill_admission_no_token = False
-        # Check if the grammar is ready in the grammar queue
-        if self.grammar_manager.has_waiting_grammars():
-            ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
-            for req in ready_grammar_requests:
-                self._add_request_to_queue(req)
-
-        if self.enable_priority_preemption or self.is_hybrid_swa:
-            # Reset batch_is_full to try preemption with a prefill adder.
-            running_batch.batch_is_full = False
-        if running_batch.is_empty():
-            # An empty batch has no request left to leave, and only a leaving
-            # request clears the flag elsewhere, so admission would stay shut.
-            running_batch.batch_is_full = False
-
-        if (
-            running_batch.batch_is_full or len(self.waiting_queue) == 0
-        ) and self.chunked_req is None:
-            return None, running_batch
-
-        running_bs = len(running_batch.reqs)
-        # Skipped during a chunked prefill: that pass must proceed regardless.
-        if (
-            self.min_free_slots_delayer is not None
-            and self.chunked_req is None
-            and self.min_free_slots_delayer.should_delay(
-                running_bs=running_bs,
-                num_allocatable_reqs=self.get_num_allocatable_reqs(
-                    running_bs, running_batch=running_batch
-                ),
-            )
-        ):
-            return None, running_batch
-
-        num_allocatable_reqs = self.get_num_allocatable_reqs(
-            running_bs, running_batch=running_batch
-        )
-        if running_bs == 0 and self.chunked_req is None and num_allocatable_reqs <= 0:
-            if self.get_prefill_adder_class().release_request_slot(
-                self.tree_cache, self.waiting_queue
-            ):
-                num_allocatable_reqs = self.get_num_allocatable_reqs(
-                    running_bs, running_batch=running_batch
-                )
-
-        # A chunked request skips this check: it keeps its req_to_token row across
-        # chunks, and under PP it (or a dllm request) may finish in another
-        # microbatch, so holding it back here would leak its memory.
-        if (
-            num_allocatable_reqs <= 0
-            and self.chunked_req is None
-            and not self.enable_priority_preemption
-        ):
-            running_batch.batch_is_full = True
+        if not self._prefill_has_room(running_batch):
             return None, running_batch
 
         # After the early returns, so a full-batch pass does not scan the queue.
@@ -5552,7 +5500,7 @@ class Scheduler(
             )
         )
 
-        if TEST_RETRACT and running_bs > TEST_RETRACT_NO_PREFILL_BS:
+        if TEST_RETRACT and len(running_batch.reqs) > TEST_RETRACT_NO_PREFILL_BS:
             # If we are testing retraction and the running batch size exceeds
             # TEST_RETRACT_NO_PREFILL_BS, we skip the prefill to keep the requests
             # in the waiting queue.
@@ -5568,44 +5516,10 @@ class Scheduler(
                 return None, running_batch
             prefill_delayer_single_pass = None
 
-        # Determine chunked_prefill_size for this batch
-        chunked_prefill_size = self.chunked_prefill_size
-        if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
-            history_len = self.chunked_req.prefix_len
-            dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
-            if dynamic_size is not None:
-                chunked_prefill_size = dynamic_size
-        max_prefill_tokens = self.max_prefill_tokens
-        num_mixed_decode_tokens = running_bs if self.is_mixed_chunk else 0
-
-        # Prefill policy
-        # Get BLOCK_M from the backend for tile-budget admission logic
-        attn_backend = self.tp_worker.model_runner.attn_backend
-        if hasattr(attn_backend, "extend_attention_block_m"):
-            prefill_tile_block_m = attn_backend.extend_attention_block_m
-        else:
-            prefill_tile_block_m = 64  # Fallback for non-Triton backends
-
-        adder = self.get_prefill_adder_class()(
-            self.page_size,
-            self.tree_cache,
-            self.token_to_kv_pool_allocator,
-            running_batch,
-            self.new_token_ratio_tracker.current,
-            max_prefill_tokens,
-            chunked_prefill_size,
-            num_mixed_decode_tokens,
-            self.priority_scheduling_preemption_threshold,
-            max_prefill_bs=int(self.max_prefill_bs),
-            max_running_requests=self.get_max_running_requests(),
-            prefill_max_requests=get_schedule().prefill_max_requests,
+        adder = self._create_prefill_adder(
+            running_batch=running_batch,
             prefill_delayer_single_pass=prefill_delayer_single_pass,
-            dllm_config=self.dllm_config,
-            waiting_queue_len=len(self.waiting_queue),
-            prefill_tile_block_m=prefill_tile_block_m,
-            kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
-
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
         if resumed_req is not None:
@@ -5628,42 +5542,152 @@ class Scheduler(
                 # Its last chunk is in this batch.
                 move([resumed_req], self.prefill_launched_reqs)
 
-        running_loras = None
-        if self.enable_lora:
-            running_reqs = running_batch.reqs
-            if get_parallel().pp_size > 1:
-                running_reqs = [*running_reqs, *self._get_all_pp_reqs()]
-            running_loras = {req.lora_id for req in running_reqs if not req.finished()}
-
-            # Account for LoRAs that are already loaded in the adder, such as chunked requests
-            running_loras.update(req.lora_id for req in adder.counted_reqs)
-
-            if self.lora_drainer:
-                lora_manager = self.tp_worker.model_runner.lora_manager
-                self.lora_drainer.update_draining_state(
-                    self.waiting_queue,
-                    [*running_reqs, *adder.counted_reqs],
-                    pinned_loras=(
-                        {
-                            uid
-                            for uid, ref in lora_manager.lora_refs.items()
-                            if ref.pinned
-                        }
-                        if lora_manager.num_pinned_loras
-                        else None
-                    ),
-                )
-
+        running_loras = (
+            self._prefill_running_loras(adder=adder, running_batch=running_batch)
+            if self.enable_lora
+            else None
+        )
         with self.tree_cache.prefill_scan(
             adder.memory_budget, num_candidates=len(self.waiting_queue)
         ) as scan:
-            self._scan_waiting_queue(adder, running_batch, scan, running_loras)
+            self._scan_waiting_queue(
+                adder=adder,
+                running_batch=running_batch,
+                scan=scan,
+                running_loras=running_loras,
+            )
 
         return self._finish_prefill_batch(
-            adder,
-            running_batch,
+            adder=adder,
+            running_batch=running_batch,
             resumed_req=resumed_req,
         )
+
+    def _prefill_has_room(self, running_batch: ScheduleBatch) -> bool:
+        """Collect ready requests and check capacity before ranking the queue."""
+        # Check if the grammar is ready in the grammar queue
+        if self.grammar_manager.has_waiting_grammars():
+            ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
+            for req in ready_grammar_requests:
+                self._add_request_to_queue(req)
+
+        if self.enable_priority_preemption or self.is_hybrid_swa:
+            # Reset batch_is_full to try preemption with a prefill adder.
+            running_batch.batch_is_full = False
+        if running_batch.is_empty():
+            # An empty batch has no request left to leave, and only a leaving
+            # request clears the flag elsewhere, so admission would stay shut.
+            running_batch.batch_is_full = False
+
+        if (
+            running_batch.batch_is_full or len(self.waiting_queue) == 0
+        ) and self.chunked_req is None:
+            return False
+
+        running_bs = len(running_batch.reqs)
+        # Skipped during a chunked prefill: that pass must proceed regardless.
+        if (
+            self.min_free_slots_delayer is not None
+            and self.chunked_req is None
+            and self.min_free_slots_delayer.should_delay(
+                running_bs=running_bs,
+                num_allocatable_reqs=self.get_num_allocatable_reqs(
+                    running_bs, running_batch=running_batch
+                ),
+            )
+        ):
+            return False
+
+        num_allocatable_reqs = self.get_num_allocatable_reqs(
+            running_bs, running_batch=running_batch
+        )
+        if running_bs == 0 and self.chunked_req is None and num_allocatable_reqs <= 0:
+            if self.get_prefill_adder_class().release_request_slot(
+                self.tree_cache, self.waiting_queue
+            ):
+                num_allocatable_reqs = self.get_num_allocatable_reqs(
+                    running_bs, running_batch=running_batch
+                )
+
+        # A chunked request skips this check: it keeps its req_to_token row across
+        # chunks, and under PP it (or a dllm request) may finish in another
+        # microbatch, so holding it back here would leak its memory.
+        if (
+            num_allocatable_reqs <= 0
+            and self.chunked_req is None
+            and not self.enable_priority_preemption
+        ):
+            running_batch.batch_is_full = True
+            return False
+        return True
+
+    def _create_prefill_adder(
+        self,
+        *,
+        running_batch: ScheduleBatch,
+        prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
+    ) -> PrefillAdder:
+        # Determine chunked_prefill_size for this batch
+        chunked_prefill_size = self.chunked_prefill_size
+        if self.chunked_req is not None and self.dynamic_chunk_sizer is not None:
+            history_len = self.chunked_req.prefix_len
+            dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
+            if dynamic_size is not None:
+                chunked_prefill_size = dynamic_size
+        max_prefill_tokens = self.max_prefill_tokens
+        num_mixed_decode_tokens = len(running_batch.reqs) if self.is_mixed_chunk else 0
+
+        # Prefill policy
+        # Get BLOCK_M from the backend for tile-budget admission logic
+        attn_backend = self.tp_worker.model_runner.attn_backend
+        if hasattr(attn_backend, "extend_attention_block_m"):
+            prefill_tile_block_m = attn_backend.extend_attention_block_m
+        else:
+            prefill_tile_block_m = 64  # Fallback for non-Triton backends
+
+        return self.get_prefill_adder_class()(
+            self.page_size,
+            self.tree_cache,
+            self.token_to_kv_pool_allocator,
+            running_batch,
+            self.new_token_ratio_tracker.current,
+            max_prefill_tokens,
+            chunked_prefill_size,
+            num_mixed_decode_tokens,
+            self.priority_scheduling_preemption_threshold,
+            max_prefill_bs=int(self.max_prefill_bs),
+            max_running_requests=self.get_max_running_requests(),
+            prefill_max_requests=get_schedule().prefill_max_requests,
+            prefill_delayer_single_pass=prefill_delayer_single_pass,
+            dllm_config=self.dllm_config,
+            waiting_queue_len=len(self.waiting_queue),
+            prefill_tile_block_m=prefill_tile_block_m,
+            kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+        )
+
+    def _prefill_running_loras(
+        self, *, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> set[Optional[str]]:
+        running_reqs = running_batch.reqs
+        if get_parallel().pp_size > 1:
+            running_reqs = [*running_reqs, *self._get_all_pp_reqs()]
+        running_loras = {req.lora_id for req in running_reqs if not req.finished()}
+
+        # Account for LoRAs that are already loaded in the adder, such as chunked requests
+        running_loras.update(req.lora_id for req in adder.counted_reqs)
+
+        if self.lora_drainer:
+            lora_manager = self.tp_worker.model_runner.lora_manager
+            self.lora_drainer.update_draining_state(
+                self.waiting_queue,
+                [*running_reqs, *adder.counted_reqs],
+                pinned_loras=(
+                    {uid for uid, ref in lora_manager.lora_refs.items() if ref.pinned}
+                    if lora_manager.num_pinned_loras
+                    else None
+                ),
+            )
+        return running_loras
 
     def _scan_waiting_queue(
         self,
@@ -5697,76 +5721,27 @@ class Scheduler(
             # candidate: the resumed chunk or mixed decode rows can spend it.
             if adder.chunked_req_waits or adder.budget_state() == AddReqResult.OTHER:
                 break
-            if running_loras is not None and not self.can_schedule_lora_req(
-                req, running_loras
+            if not self._compatible_prefill_candidate(
+                req=req,
+                admitted=adder.can_run_list,
+                running_loras=running_loras,
+                enable_mis=enable_mis,
             ):
                 if bounded_active:
                     self.schedule_planner.mark_admission_skipped(req)
                 continue
-
-            # A resumed chunk or the first admitted row sets the batch's pooling
-            # and embedding modes. Multi-item scoring requires delimiters on every row.
-            if adder.can_run_list and (
-                (req.token_indices_to_pool is not None)
-                != (adder.can_run_list[0].token_indices_to_pool is not None)
-                or (req.input_embeds is not None)
-                != (adder.can_run_list[0].input_embeds is not None)
-                or (
-                    enable_mis
-                    and (req.multi_item_delimiter_indices is not None)
-                    != (adder.can_run_list[0].multi_item_delimiter_indices is not None)
-                )
+            if not self._ensure_prefill_slot(
+                req=req, adder=adder, running_batch=running_batch
             ):
-                if bounded_active:
-                    self.schedule_planner.mark_admission_skipped(req)
-                continue
-
-            running_bs = len(running_batch.reqs)
-            candidate_beam_width = (
-                req.beam_group.beam_width if req.beam_group is not None else None
-            )
-            counted_reqs = adder.counted_reqs
-            num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
-            if len(counted_reqs) >= self.get_num_allocatable_reqs(
-                running_bs,
-                candidate_beam_width,
-                running_batch=running_batch,
-                num_held_rows=num_held_rows,
-                admitted_reqs=counted_reqs,
-            ):
-                running_batch.batch_is_full = True
-
-            if running_batch.batch_is_full:
-                if not self.enable_priority_preemption or not adder.preempt_to_schedule(
-                    req, self.request_retirer
-                ):
-                    break
-
+                break
             if (
                 self.enable_hicache_storage
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
-            ):
-                prefetch_done = self.tree_cache.check_prefetch_progress(
-                    req.cache_request_handle
-                )
-                req.time_stats.observe_storage_prefetch_ready(prefetch_done)
-                if not prefetch_done:
-                    # skip staging requests that are ongoing prefetch
-                    if bounded_active:
-                        self.schedule_planner.mark_admission_skipped(req)
-                    continue
-                # Pop the L3-loaded span. Unified cache exposes its absolute
-                # start so cache-mode L2/L3 attribution survives L3-tail eviction.
-                loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
-                    req.cache_request_handle
-                )
-                if loaded_tokens > 0:
-                    req.storage_hit_length = loaded_tokens
-                    req.storage_hit_start = loaded_start
-                    # Cache-mode host memory is a resident L2 tier. Buffer mode
-                    # marks the staged span below once it is surfaced.
-                    req.host_hit_is_storage = False
+            ) and not self._prefetch_ready(req):
+                if bounded_active:
+                    self.schedule_planner.mark_admission_skipped(req)
+                continue
 
             with scan.match(req) as scope:
                 if adder.should_defer(req):
@@ -5813,6 +5788,77 @@ class Scheduler(
                     "nothing that holds memory will free it."
                 ),
             )
+
+    def _compatible_prefill_candidate(
+        self,
+        *,
+        req: Req,
+        admitted: List[Req],
+        running_loras: Optional[set[Optional[str]]],
+        enable_mis: bool,
+    ) -> bool:
+        if running_loras is not None and not self.can_schedule_lora_req(
+            req, running_loras
+        ):
+            return False
+        if not admitted:
+            return True
+        # A resumed chunk or the first admitted row sets the modes for the batch.
+        first = admitted[0]
+        return (
+            (req.token_indices_to_pool is None) == (first.token_indices_to_pool is None)
+            and (req.input_embeds is None) == (first.input_embeds is None)
+            and (
+                not enable_mis
+                or (req.multi_item_delimiter_indices is None)
+                == (first.multi_item_delimiter_indices is None)
+            )
+        )
+
+    def _ensure_prefill_slot(
+        self, *, req: Req, adder: PrefillAdder, running_batch: ScheduleBatch
+    ) -> bool:
+        running_bs = len(running_batch.reqs)
+        candidate_beam_width = (
+            req.beam_group.beam_width if req.beam_group is not None else None
+        )
+        counted_reqs = adder.counted_reqs
+        num_held_rows = sum(r.kv.holds_kv for r in counted_reqs)
+        if len(counted_reqs) >= self.get_num_allocatable_reqs(
+            running_bs,
+            candidate_beam_width,
+            running_batch=running_batch,
+            num_held_rows=num_held_rows,
+            admitted_reqs=counted_reqs,
+        ):
+            running_batch.batch_is_full = True
+
+        if running_batch.batch_is_full:
+            if not self.enable_priority_preemption or not adder.preempt_to_schedule(
+                req, self.request_retirer
+            ):
+                return False
+        return True
+
+    def _prefetch_ready(self, req: Req) -> bool:
+        prefetch_done = self.tree_cache.check_prefetch_progress(
+            req.cache_request_handle
+        )
+        req.time_stats.observe_storage_prefetch_ready(prefetch_done)
+        if not prefetch_done:
+            return False
+        # Pop the L3-loaded span. Unified cache exposes its absolute
+        # start so cache-mode L2/L3 attribution survives L3-tail eviction.
+        loaded_tokens, loaded_start = self.tree_cache.pop_prefetch_loaded_span(
+            req.cache_request_handle
+        )
+        if loaded_tokens > 0:
+            req.storage_hit_length = loaded_tokens
+            req.storage_hit_start = loaded_start
+            # Cache-mode host memory is a resident L2 tier. Buffer mode
+            # marks the staged span below once it is surfaced.
+            req.host_hit_is_storage = False
+        return True
 
     def _finish_prefill_batch(
         self,
@@ -5865,7 +5911,25 @@ class Scheduler(
         batch_chunked_req = (
             self.chunked_req if self.chunked_req in can_run_set else None
         )
-        # Create a new batch
+        new_batch = self._build_prefill_batch(
+            adder=adder,
+            running_batch=running_batch,
+            batch_chunked_req=batch_chunked_req,
+        )
+        running_batch = self._mix_prefill_with_running(
+            new_batch=new_batch,
+            running_batch=running_batch,
+        )
+        return new_batch, running_batch
+
+    def _build_prefill_batch(
+        self,
+        *,
+        adder: PrefillAdder,
+        running_batch: ScheduleBatch,
+        batch_chunked_req: Optional[Req],
+    ) -> ScheduleBatch:
+        can_run_list = adder.can_run_list
         new_batch = ScheduleBatch.init_new(
             can_run_list,
             self.req_to_token_pool,
@@ -5906,7 +5970,11 @@ class Scheduler(
             ),
         )
 
-        # Mixed-style chunked prefill
+        return new_batch
+
+    def _mix_prefill_with_running(
+        self, *, new_batch: ScheduleBatch, running_batch: ScheduleBatch
+    ) -> ScheduleBatch:
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
@@ -5948,7 +6016,7 @@ class Scheduler(
         else:
             new_batch.decoding_reqs = None
 
-        return new_batch, running_batch
+        return running_batch
 
     def can_schedule_lora_req(
         self, req: Req, running_loras: set[Optional[str]]

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from enum import Enum, auto
+from enum import Enum
 from typing import TYPE_CHECKING
 
 import msgspec
@@ -16,27 +14,32 @@ if TYPE_CHECKING:
 
 
 class PrefixMatchMode(Enum):
-    PROBE = auto()  # Refresh the hit without staging a working copy.
-    PREFILL = auto()
-    PREFILL_DEFERRED_SLOT = auto()  # Stage the copy, bind its destination with the row.
+    PROBE = False, False
+    PREFILL = True, False
+    PREFILL_DEFERRED_SLOT = True, True
 
-    def flags(self, tree_cache: BasePrefixCache) -> dict[str, bool]:
-        return {
-            "cow_mamba": self is not PrefixMatchMode.PROBE
-            and tree_cache.supports_mamba(),
-            "defer_cow_slot": self is PrefixMatchMode.PREFILL_DEFERRED_SLOT,
-        }
+    def __init__(self, stage_cow: bool, defer_slot: bool):
+        self.stage_cow = stage_cow
+        self.defer_slot = defer_slot
 
 
-class MatchScope(msgspec.Struct, kw_only=True):
-    """A candidate keeps its provisional state only when admitted."""
+class MatchScope(msgspec.Struct):
+    """One provisional match. Only stateful matches need a rollback record."""
 
-    previous_kv: ReqKvInfo | None
-    had_state_slot: bool
-    retained: bool = False
+    cache: BasePrefixCache
+    req: Req | None = None
+    previous_kv: ReqKvInfo | None = None
+    had_state_slot: bool = False
+
+    def __enter__(self) -> MatchScope:
+        return self
 
     def keep(self) -> None:
-        self.retained = True
+        self.req = None
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.req is not None:
+            self.cache.discard_prefill_match(self.req, self)
 
 
 class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
@@ -44,21 +47,21 @@ class PrefillScan(msgspec.Struct, frozen=True, kw_only=True):
 
     cache: BasePrefixCache
     mode: PrefixMatchMode
-    track_state: bool
+    stateless_scope: MatchScope | None
 
-    @contextmanager
-    def match(self, req: Req) -> Iterator[MatchScope]:
-        previous_kv = req.kv if self.track_state else None
-        scope = MatchScope(
-            previous_kv=previous_kv,
-            had_state_slot=previous_kv is not None and previous_kv.holds_mamba,
-        )
+    def match(self, req: Req) -> MatchScope:
+        if self.stateless_scope is not None:
+            req.init_next_round_input(self.cache, match_mode=self.mode)
+            return self.stateless_scope
+
+        scope = MatchScope(self.cache, req, req.kv, req.kv.holds_mamba)
         try:
             req.init_next_round_input(self.cache, match_mode=self.mode)
-            yield scope
-        finally:
-            if not scope.retained and self.track_state:
-                self.cache.discard_prefill_match(req, scope)
+        except BaseException:
+            # The caller's context has not been entered yet.
+            self.cache.discard_prefill_match(req, scope)
+            raise
+        return scope
 
 
 class PendingStateInit(msgspec.Struct, frozen=True, kw_only=True):

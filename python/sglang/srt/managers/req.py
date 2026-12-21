@@ -1210,7 +1210,8 @@ class Req(ReqDllmMixin):
                 tree_cache,
                 token_ids_to_match,
                 max_prefix_len=key_limit,
-                **match_mode.flags(tree_cache),
+                cow_mamba=match_mode.stage_cow and tree_cache.supports_mamba(),
+                defer_cow_slot=match_mode.defer_slot,
             )
             # Starting a new round also resets hints a ranking probe can leave intact.
             self.mamba_branching_seqlen = result.mamba_branching_seqlen

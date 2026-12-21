@@ -434,7 +434,15 @@ class SchedulerDllmMixin:
                 return
 
         incoming_reqs = [req for req in batch if req.dllm_phase == incoming_phase]
-        if incoming_reqs and not self.dllm_manager.draining_after_retraction():
+        if not incoming_reqs:
+            return
+
+        # Leave room for the holders that cannot run in this phase. The
+        # fallback decode below must be able to spend this reservation.
+        blocks = self.dllm_manager.pending_decode_blocks(adder.can_run_list)
+        with adder.memory_budget.reserve_decode_blocks(
+            blocks, self.dllm_config.block_size
+        ):
             self.process_dllm_incoming_reqs(
                 adder, incoming_reqs, running_batch=running_batch
             )
@@ -557,11 +565,18 @@ class DllmManager:
         self.waiting_queue = IndexedReqList(ListKind.DLLM, abort=self._abort)
         self._abort_one = abort
 
-    def draining_after_retraction(self) -> bool:
-        # Re-admitting a context before the other holders finish can
-        # immediately take back the space their next decode block needs.
-        return any(r.is_retracted for r in self.waiting_queue) and any(
-            r.dllm_initialized for r in self.waiting_queue
+    def pending_decode_blocks(self, scheduled: List[Req]) -> int:
+        """Count fresh blocks a retry would otherwise take from surviving rows."""
+        if not any(req.is_retracted for req in self.waiting_queue):
+            return 0
+        scheduled = set(scheduled)
+        return sum(
+            1
+            for req in self.waiting_queue
+            if req.dllm_initialized
+            and req.kv.holds_kv
+            and req not in scheduled
+            and not req.dllm_incomplete_ids
         )
 
     def get_prefill_requests(self) -> List[Req]:
